@@ -1,0 +1,6 @@
+interface:
+  display_name: "Mac Operations"
+  short_description: "Check Mac health, disk space and checkout status"
+  default_prompt: "Use $mac-operations to check this repository's Mac readiness without making changes."
+policy:
+  allow_implicit_invocation: false
