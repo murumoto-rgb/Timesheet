@@ -4,6 +4,10 @@ This single-user FastAPI/static-HTML application can write QuickBooks time entri
 Development and tests do not authorize writes to real books; use synthetic fixtures
 or an explicitly authorized sandbox. Keep unrelated local work and private data safe.
 
+## Costs need the owner's approval
+
+The owner doesn't always know how a request affects costs. Before making any addition, change or deletion to a repo, service, schedule or process that is likely to increase monthly costs, tell the owner in plain language what would cost more, which service would charge for it, and the estimated increase in dollars per month. Show how the estimate was worked out and how certain it is. If the amount can't be estimated, say so and explain what it depends on. Offer a cheaper option if there is one, and wait for the owner's approval before going ahead. This covers hosting, databases, data transfer, storage, scheduled jobs, automated tests, AI usage and paid subscriptions.
+
 ## Task-specific references
 
 - Use `README.md` for setup and `docs/RELEASE_AND_RECOVERY.md` for validation,
