@@ -28,19 +28,6 @@ const ProjectWorkspace = (() => {
   const isObject = (value) => !!value && typeof value === "object" && !Array.isArray(value);
   const validDate = (value) => typeof value === "string" && /^\d{4}-\d{2}-\d{2}$/.test(value)
     && Number.isFinite(Date.parse(value + "T00:00:00Z")) && new Date(value + "T00:00:00Z").toISOString().slice(0, 10) === value;
-  function pendingTickets() {
-    try {
-      const raw = localStorage.getItem(storageKey("pending-writes"));
-      const tickets = raw === null ? {} : JSON.parse(raw);
-      if (!isObject(tickets) || Object.entries(tickets).some(([signature, ticket]) =>
-        !isObject(ticket) || !isObject(ticket.body) || !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(ticket.id)
-        || !["POST", "PUT", "DELETE"].includes(ticket.method) || !/^\/api\/timeactivity(?:\/[A-Za-z0-9_-]+)?$/.test(ticket.endpoint)
-        || signature !== JSON.stringify([ticket.method, ticket.endpoint, stable(ticket.body)]))) throw new Error();
-      return tickets;
-    } catch {
-      throw new Error("Saved retry information on this device is unreadable. Saving is paused to avoid duplicate records. Keep this browser data and review QuickBooks before recovering it.");
-    }
-  }
   function warning(message) {
     el("writeWarning").hidden = !message;
     el("writeWarning").textContent = message || "";
@@ -49,6 +36,77 @@ const ProjectWorkspace = (() => {
     if (Array.isArray(value)) return value.map(stable);
     if (value && typeof value === "object") return Object.fromEntries(Object.keys(value).sort().filter((k) => value[k] !== undefined && k !== "operation_id").map((k) => [k, stable(value[k])]));
     return value;
+  }
+  // Retry tickets and batch records live in IndexedDB. A Web Lock does not keep
+  // localStorage current across tabs, so a read-then-write there can erase another
+  // tab's ticket. One IndexedDB transaction reads and writes the latest data.
+  const STORES = ["tickets", "retired", "batch"];
+  let database = null;
+  const result = (request) => new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result); request.onerror = () => reject(request.error);
+  });
+  function openDatabase() {
+    database ||= new Promise((resolve, reject) => {
+      const request = indexedDB.open("timesheet-recovery", 1);
+      request.onupgradeneeded = () => STORES.forEach((name) => request.result.createObjectStore(name));
+      request.onsuccess = () => { request.result.onversionchange = () => { request.result.close(); database = null; }; resolve(request.result); };
+      request.onerror = () => reject(request.error);
+    });
+    return database;
+  }
+  // Resolves only after the browser has committed the transaction.
+  async function transaction(mode, work) {
+    const unsafe = () => { database = null; return new Error("This browser cannot preserve your work safely. Enable site storage before saving."); };
+    const db = await openDatabase().catch(() => { throw unsafe(); });
+    try {
+      const tx = db.transaction(STORES, mode, { durability: "strict" });
+      const committed = new Promise((resolve, reject) => { tx.oncomplete = resolve; tx.onabort = () => reject(tx.error || new DOMException("Aborted", "AbortError")); });
+      committed.catch(() => {});
+      let value;
+      try { value = await work(tx); }
+      catch (error) { try { tx.abort(); } catch { /* already finished */ } throw error; }
+      await committed;
+      return value;
+    } catch (error) { throw error instanceof DOMException ? unsafe() : error; }
+  }
+  // Earlier builds saved tickets and batches in localStorage. They are read from
+  // there until settled. Unlike read(), this never hides unreadable data.
+  function legacy(kind, fallback) {
+    const raw = localStorage.getItem(storageKey(kind));
+    return raw === null ? fallback : JSON.parse(raw);
+  }
+  async function pendingTickets(tx) {
+    const scope = storageKey("pending-writes"), range = IDBKeyRange.bound([scope], [scope, []]);
+    const store = tx.objectStore("tickets");
+    try {
+      const [keys, saved, retired] = await Promise.all([result(store.getAllKeys(range)), result(store.getAll(range)),
+        result(tx.objectStore("retired").getAllKeys(range))]);
+      const older = legacy("pending-writes", {}), gone = new Set(retired.map(([, id]) => id));
+      if (!isObject(older)) throw new Error();
+      const tickets = Object.fromEntries([...Object.entries(older).filter(([, ticket]) => !gone.has(ticket?.id)),
+        ...keys.map(([, signature], index) => [signature, saved[index]])]);
+      if (Object.entries(tickets).some(([signature, ticket]) =>
+        !isObject(ticket) || !isObject(ticket.body) || !/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/i.test(ticket.id)
+        || !["POST", "PUT", "DELETE"].includes(ticket.method) || !/^\/api\/timeactivity(?:\/[A-Za-z0-9_-]+)?$/.test(ticket.endpoint)
+        || signature !== JSON.stringify([ticket.method, ticket.endpoint, stable(ticket.body)]))) throw new Error();
+      return tickets;
+    } catch {
+      throw new Error("Saved retry information on this device is unreadable. Saving is paused to avoid duplicate records. Keep this browser data and review QuickBooks before recovering it.");
+    }
+  }
+  // Removes a ticket only while it still carries this ID, never a newer one.
+  async function settleTicket(signature, id) {
+    const scope = storageKey("pending-writes");
+    const older = await transaction("readwrite", async (tx) => {
+      const store = tx.objectStore("tickets");
+      if ((await result(store.get([scope, signature])))?.id === id) store.delete([scope, signature]);
+      const saved = legacy("pending-writes", {});
+      if (saved[signature]?.id !== id) return null;
+      tx.objectStore("retired").put(true, [scope, id]); // an out-of-date read cannot bring it back
+      delete saved[signature];
+      return saved;
+    });
+    if (older) try { localStorage.setItem(scope, JSON.stringify(older)); } catch { /* the retired mark already hides it */ }
   }
   function locked(kind, callback, { ifAvailable = false } = {}) {
     if (!window.isSecureContext || !navigator.locks?.request) {
@@ -65,15 +123,14 @@ const ProjectWorkspace = (() => {
     const signature = JSON.stringify([method, endpoint, original]);
     if (inFlight.has(signature)) return (await inFlight.get(signature)).clone();
     const task = (async () => {
-      const { ticket, firstAttempt } = await locked("pending-writes", () => {
-        const tickets = pendingTickets(), existing = tickets[signature];
+      const { ticket, firstAttempt } = await locked("pending-writes", () => transaction("readwrite", async (tx) => {
+        const existing = (await pendingTickets(tx))[signature];
         if (explicitId && existing && existing.id !== explicitId) throw new Error("Another saved request has these same fields. Review the original save IDs in Reconcile time before retrying.");
         const ticket = existing || { id: explicitId || uuid(), method, endpoint, body: original, createdAt: new Date().toISOString() };
-        tickets[signature] = ticket;
-        // All tabs read and persist atomically, before any outbound request.
-        store("pending-writes", tickets);
+        // Committed before any outbound request.
+        tx.objectStore("tickets").put(ticket, [storageKey("pending-writes"), signature]);
         return { ticket, firstAttempt: !existing && !explicitId };
-      });
+      }));
       const controller = new AbortController();
       const timeout = setTimeout(() => controller.abort(), 45000);
       try {
@@ -88,15 +145,12 @@ const ProjectWorkspace = (() => {
           && !/UNCERTAIN|PENDING|IN_PROGRESS|BUSY|UNKNOWN|COMPANY|OPERATION_MISMATCH/.test(code);
         const confirmed = response.ok && data && (data.Id || data.deleted) && data.operationId === ticket.id;
         if (confirmed || rejectedReceipt || firstValidationRejection) {
-          await locked("pending-writes", () => {
-            const current = pendingTickets();
-            // A delayed callback must never erase another tab's newer ticket.
-            if (current[signature]?.id === ticket.id) { delete current[signature]; store("pending-writes", current); }
-          });
+          // A delayed callback must never erase another tab's newer ticket.
+          await locked("pending-writes", () => settleTicket(signature, ticket.id));
         }
         if (response.ok && !confirmed) throw new Error("QuickBooks returned an unclear save result. Use Reconcile time before retrying; the original save ID has been kept.");
         if (data?.appWarning) warning(data.appWarning);
-        else if (confirmed) pendingWarning();
+        else if (confirmed) await pendingWarning();
         return response;
       } catch (error) {
         warning("A save result is uncertain. Your original save ID is kept on this device. Check Reconcile time, or retry the unchanged entry; do not create a replacement.");
@@ -106,9 +160,9 @@ const ProjectWorkspace = (() => {
     inFlight.set(signature, task);
     try { return (await task).clone(); } finally { inFlight.delete(signature); }
   }
-  function pendingWarning() {
+  async function pendingWarning() {
     try {
-      const count = Object.keys(pendingTickets()).length;
+      const count = Object.keys(await transaction("readonly", pendingTickets)).length;
       warning(count ? `${count} save ${count === 1 ? "result needs" : "results need"} review. Open Tools & settings → Reconcile time. Nothing retries automatically.` : "");
     } catch (error) { warning(error.message); }
   }
@@ -353,7 +407,8 @@ const ProjectWorkspace = (() => {
         + (data.caveats || []).map((text) => `<p class="project-note">${escape(text)}</p>`).join("")
         + '<button type="button" class="ie-btn" id="downloadReconciliation">Download check</button>';
       el("downloadReconciliation").onclick = () => download(`reconciliation-${start}-${end}.json`, JSON.stringify({ checkedAt: new Date().toISOString(), appSnapshot: { entries: snapshot.length, minutes }, ...data }, null, 2), "application/json");
-      const tickets = Object.values(pendingTickets());
+      const tickets = Object.values(await transaction("readonly", pendingTickets));
+      if (sequence !== reconciliationSequence) return;
       if (tickets.length) {
         const pending = document.createElement("div"); pending.innerHTML = `<h3>Uncertain saves on this device (${tickets.length})</h3><p class="sub">Review each original request before retrying. The same save ID is reused; successful records are not recreated.</p>`;
         tickets.forEach((ticket) => {
@@ -394,10 +449,12 @@ const ProjectWorkspace = (() => {
   }
   let batchBusy = false;
   const batchIdentity = (record) => record.batchId || JSON.stringify([record.companyKey, record.createdAt, record.jobs.map((job) => job.body.operation_id)]);
-  function storedBatch() {
+  const unfinished = (record) => !!record?.jobs.some((job) => job.state !== "done");
+  async function storedBatch() {
+    const row = await transaction("readonly", (tx) => result(tx.objectStore("batch").get(storageKey("batch"))));
     try {
-      const raw = localStorage.getItem(storageKey("batch"));
-      const record = raw === null ? null : JSON.parse(raw);
+      const older = legacy("batch", null);
+      const record = older && !unfinished(row?.record) && !row?.replaced.includes(batchIdentity(older)) ? older : row?.record ?? null;
       if (record === null) return null;
       if (!isObject(record) || record.companyKey !== appCompanyKey || !["multi", "bulk"].includes(record.kind)
           || !Array.isArray(record.jobs) || !record.jobs.length || record.jobs.some((job) =>
@@ -407,6 +464,20 @@ const ProjectWorkspace = (() => {
             || !["waiting", "sending", "unconfirmed", "done"].includes(job.state))) throw new Error();
       return record;
     } catch { throw new Error("Saved batch recovery information is unreadable. Keep this browser data and reconcile before starting another batch."); }
+  }
+  // Pass record = null and the dismissed record as `closing` to close a batch.
+  async function saveBatch(record, closing = record) {
+    const key = storageKey("batch");
+    const retire = await transaction("readwrite", async (tx) => {
+      const store = tx.objectStore("batch"), row = await result(store.get(key));
+      const replaced = row?.replaced || [], older = legacy("batch", null);
+      // An older build's batch is retired once finished, or when it is this batch.
+      const retire = !!older && (!unfinished(older) || batchIdentity(older) === batchIdentity(closing));
+      if (retire) replaced.push(batchIdentity(older));
+      store.put({ record, replaced }, key);
+      return retire;
+    });
+    if (retire) try { localStorage.removeItem(key); } catch { /* `replaced` already hides it */ }
   }
   function showBatch(record) {
     const box = el(record.kind === "multi" ? "batchResults" : "bulkResults");
@@ -425,10 +496,10 @@ const ProjectWorkspace = (() => {
     el("dismissBatch").onclick = async () => {
       if (completed < record.jobs.length && !await askConfirm("Close this batch? Confirmed records stay in QuickBooks. Uncertain save IDs remain available in Reconcile time. The form will be cleared to prevent accidental resubmission.", "Close and clear", "Keep confirmed entries")) return;
       try {
-        await locked("batch", () => {
-          const current = storedBatch();
+        await locked("batch", async () => {
+          const current = await storedBatch();
           if (!current || batchIdentity(current) !== batchIdentity(record)) throw new Error("This batch changed in another tab. Reopen the current results before closing them.");
-          store("batch", null); box.hidden = true;
+          await saveBatch(null, record); box.hidden = true;
           if (record.kind === "multi" && draftMatches(record.formSignature)) clearFormFields();
           el("submit").disabled = false;
         }, { ifAvailable: true });
@@ -441,7 +512,7 @@ const ProjectWorkspace = (() => {
     batchBusy = true;
     try {
       await locked("batch", async () => {
-        const current = storedBatch();
+        const current = await storedBatch();
         if (starting) {
           if (current?.jobs.some((job) => job.state !== "done")) throw new Error("Review or close the previous batch before starting another one. Its original save IDs have been preserved.");
         } else {
@@ -450,18 +521,18 @@ const ProjectWorkspace = (() => {
         }
         let persisted = false;
         try {
-          store("batch", record); showBatch(record);
+          await saveBatch(record); showBatch(record);
           persisted = true;
           for (const job of record.jobs) {
             if (job.state === "done") continue;
-            job.state = "sending"; store("batch", record); showBatch(record);
+            job.state = "sending"; await saveBatch(record); showBatch(record);
             try {
               const response = await write(job.method, job.endpoint, job.body);
               if (!response.ok) throw await apiError(response, "The entry was not confirmed.");
               const data = await response.json(); job.state = "done"; job.resultId = data.Id || data.deleted;
               job.error = data.appWarning || "";
             } catch (error) { job.state = "unconfirmed"; job.error = error.message || "Uncertain outcome; review before retrying."; }
-            store("batch", record); showBatch(record);
+            await saveBatch(record); showBatch(record);
           }
         } catch (error) { warning(error.message); }
         finally {
@@ -482,7 +553,7 @@ const ProjectWorkspace = (() => {
     } catch (error) {
       batchBusy = false;
       warning(error.message);
-      try { const current = storedBatch(); if (current) showBatch(current); else el("submit").disabled = false; }
+      try { const current = await storedBatch(); if (current) showBatch(current); else el("submit").disabled = false; }
       catch { el("submit").disabled = true; }
     } finally {
       batchBusy = false;
@@ -521,9 +592,11 @@ const ProjectWorkspace = (() => {
     }
     el("logForm").addEventListener("input", scheduleDraft); el("logForm").addEventListener("change", scheduleDraft);
     window.addEventListener("beforeunload", saveDraft);
-    updateTimer(); pendingWarning();
-    try { const batch = storedBatch(); if (batch) showBatch(batch); }
-    catch (error) { warning(error.message); el("submit").disabled = true; }
+    updateTimer();
+    pendingWarning().then(async () => {
+      try { const batch = await storedBatch(); if (batch && !batchBusy) showBatch(batch); }
+      catch (error) { warning(error.message); el("submit").disabled = true; }
+    });
   }
   return { init, write, warning, openModal, closeModal, scheduleDraft, saveDraft, clearDraft, updateTimer, draftSignature, draftMatches,
     isExpense, context, projectPanels, bindPanels, openReconciliation, read, store, download, runBatch,

@@ -72,6 +72,19 @@ export async function openApp(browser, data = {}, view, options = {}) {
   return { ctx, page, errors };
 }
 
+// Reads saved retry data straight from the browser database, not through app code.
+export function savedRecords(page, store) {
+  return page.evaluate((store) => new Promise((resolve, reject) => {
+    const open = indexedDB.open("timesheet-recovery");
+    open.onerror = () => reject(open.error);
+    open.onsuccess = () => {
+      const request = open.result.transaction(store).objectStore(store).getAll();
+      request.onsuccess = () => { open.result.close(); resolve(request.result); };
+      request.onerror = () => reject(request.error);
+    };
+  }), store);
+}
+
 // Read the .mstat blocks of a named .money card ("Practice", "concentration",
 // "Subcontractor", "Accounts receivable") as { label: value }.
 export async function moneyStats(page, titleIncludes) {

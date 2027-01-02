@@ -1,6 +1,6 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
-import { launch, openApp } from "./harness.mjs";
+import { launch, openApp, savedRecords } from "./harness.mjs";
 
 const d = new Date(), today = `${d.getFullYear()}-${String(d.getMonth()+1).padStart(2,"0")}-${String(d.getDate()).padStart(2,"0")}`;
 const entries = [{ id: "e1", date: today, hours: 0, minutes: 15, employee: "Murat", employeeId: "55", nameOf: "Employee", itemId: "5", service: "PR", customer: "Acme", customerId: "10", billable: true, billableStatus: "Billable", hourlyRate: 200, description: "old", syncToken: "9" }];
@@ -35,7 +35,7 @@ test("uncertain save reloads and unchanged retry reuses UUID, changed notes get 
   const { ctx, page } = await openApp(browser, { ...data, entries: [] }); const bodies = []; let first = true;
   await page.route("**/api/timeactivity", async r => { const body = r.request().postDataJSON(); bodies.push(body); if (first) { first = false; return r.abort(); } return r.fulfill({ json: { Id: "saved", SyncToken: "2", operationId: body.operation_id } }); });
   await page.click("#projectBtn"); await page.locator('#pickerList .pick-item', { hasText: "Acme" }).first().click(); await page.fill("#durh", "0.25"); await page.fill("#desc", "retry me"); await page.click("#submit"); await page.waitForFunction(() => document.querySelector("#writeWarning")?.textContent.includes("uncertain"));
-  const pending = await page.evaluate(() => JSON.parse(localStorage.getItem("timesheet:fixture-company:pending-writes"))); assert.equal(Object.keys(pending).length, 1); const ticket = Object.values(pending)[0];
+  const pending = await savedRecords(page, "tickets"); assert.equal(pending.length, 1); const ticket = pending[0];
   await page.reload(); await page.waitForSelector("#draftNotice"); await page.click("#restoreDraft");
   const retried = page.waitForResponse(r => r.request().method() === "POST" && r.url().endsWith("/api/timeactivity"));
   await page.click("#submit"); await retried; await page.waitForSelector("#submit:not([disabled])");

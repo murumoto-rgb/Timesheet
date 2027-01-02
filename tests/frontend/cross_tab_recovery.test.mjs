@@ -1,12 +1,13 @@
 import test, { before, after } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
-import { launch } from "./harness.mjs";
+import { launch, savedRecords } from "./harness.mjs";
 
 let browser;
 before(async () => { browser = await launch(); });
 after(async () => { await browser.close(); });
 const root = new URL("../../", import.meta.url);
+// localStorage keys used by builds before 2027.01.02.1.
 const pendingKey = "timesheet:fixture-company:pending-writes";
 const batchKey = "timesheet:fixture-company:batch";
 const sample = (description = "Original", date = "2026-08-30") => ({ item_id: "5", employee_id: "55", customer_id: "10", hours: 1, minutes: 0, billable: false, description, txn_date: date });
@@ -36,8 +37,9 @@ async function twoTabs(handler) {
   }
   return { ctx, first, second };
 }
-const tickets = (page) => page.evaluate((key) => JSON.parse(localStorage.getItem(key) || "{}"), pendingKey);
-const batch = (page) => page.evaluate((key) => JSON.parse(localStorage.getItem(key) || "null"), batchKey);
+const tickets = (page) => savedRecords(page, "tickets");
+const batch = async (page) => (await savedRecords(page, "batch"))[0]?.record ?? null;
+const warningShows = (page, text) => page.waitForFunction((text) => document.querySelector("#writeWarning").textContent.includes(text), text);
 const start = (page, body) => page.evaluate((body) => {
   window.savePromise = ProjectWorkspace.write("POST", "/api/timeactivity", body).then((response) => response.status);
 }, body);
@@ -141,6 +143,7 @@ test("cross-tab batches cannot overwrite active recovery or replay a stale snaps
     await uncertain(routes[2]); await second.evaluate(() => window.batchPromise);
     const replacement = await batch(second);
     await first.click("#dismissBatch");
+    await warningShows(first, "changed in another tab");
     assert.equal((await batch(first)).batchId, replacement.batchId, "old Close must not delete the replacement batch");
   } finally { await ctx.close(); }
 });
@@ -172,5 +175,111 @@ test("successful multi-day batch keeps a newer form and persisted draft", async 
     assert.equal(await first.inputValue("#desc"), "newer unsent draft during batch");
     assert.equal(await first.evaluate(() => JSON.parse(localStorage.getItem("timesheet:fixture-company:draft")).notes), "newer unsent draft during batch");
     assert.match(await first.locator("#msg").textContent(), /newer draft has been kept/);
+  } finally { await ctx.close(); }
+});
+
+// Queues one save in each tab behind a held lock, so the lock passes straight between them.
+async function race(first, second, firstBody, secondBody) {
+  await second.evaluate(() => { window.releaseLock = null; window.holding = navigator.locks.request("timesheet:fixture-company:pending-writes:lock", () => new Promise((resolve) => { window.releaseLock = resolve; })); });
+  await second.waitForFunction(() => !!window.releaseLock);
+  await Promise.all([start(first, firstBody), start(second, secondBody)]);
+  await second.evaluate(() => window.releaseLock());
+  await Promise.all([settled(first), settled(second)]);
+}
+
+test("repeated simultaneous saves from two tabs keep every ticket", async () => {
+  const calls = [];
+  const { ctx, first, second } = await twoTabs((route) => { calls.push(route.request().postDataJSON()); return uncertain(route); });
+  try {
+    for (let round = 0; round < 20; round++) await race(first, second, sample(`first ${round}`), sample(`second ${round}`));
+    assert.equal(calls.length, 40);
+    for (const page of [first, second]) {
+      assert.deepEqual(new Set((await tickets(page)).map((ticket) => ticket.id)), new Set(calls.map((body) => body.operation_id)));
+    }
+  } finally { await ctx.close(); }
+});
+
+test("two tabs saving identical fields at once share one save ID", async () => {
+  const calls = [];
+  const { ctx, first, second } = await twoTabs((route) => { calls.push(route.request().postDataJSON()); return uncertain(route); });
+  try {
+    for (let round = 0; round < 20; round++) {
+      await race(first, second, sample(`same ${round}`), sample(`same ${round}`));
+      assert.equal(calls.length, (round + 1) * 2);
+      assert.equal(calls.at(-1).operation_id, calls.at(-2).operation_id);
+    }
+    assert.equal((await tickets(first)).length, 20);
+  } finally { await ctx.close(); }
+});
+
+// Exactly what build 2026.10.08.2 wrote to localStorage for these two saves.
+const oldId = "e1a08551-83dd-4fac-9add-31be76989bd0", oldBatchId = "66af2037-05b5-4022-a2dd-8a49e71ea7e4";
+const oldBody = (description, date) => ({ billable: false, customer_id: "10", description, employee_id: "55", hours: 1, item_id: "5", minutes: 0, txn_date: date });
+const oldTicket = (id, body) => [JSON.stringify(["POST", "/api/timeactivity", body]),
+  { id, method: "POST", endpoint: "/api/timeactivity", body, createdAt: "2027-01-02T04:06:32.749Z" }];
+const oldPending = JSON.stringify(Object.fromEntries([oldTicket(oldId, oldBody("old single", "2026-08-30")), oldTicket(oldBatchId, oldBody("old batch", "2026-08-31"))]));
+const oldBatch = JSON.stringify({ batchId: "b1c51601-aa62-4819-93c5-304f951cc818", kind: "multi", companyKey: "fixture-company", createdAt: "2027-01-02T04:06:32.754Z", formSignature: "{}",
+  jobs: [{ method: "POST", endpoint: "/api/timeactivity", body: { ...oldBody("old batch", "2026-08-31"), operation_id: oldBatchId }, label: "old batch day", state: "unconfirmed", error: "The entry was not confirmed." }] });
+const seedOldBuild = async (page, pending, record = null) => {
+  await page.evaluate(({ entries }) => entries.forEach(([key, value]) => { if (value) localStorage.setItem(key, value); }), { entries: [[pendingKey, pending], [batchKey, record]] });
+  await page.reload();
+  await page.waitForSelector("#workspaceMenuButton:not([hidden])");
+};
+
+test("tickets and batches saved by the old version stay readable and keep their IDs", async () => {
+  const calls = [];
+  const { ctx, first } = await twoTabs((route) => { calls.push(route.request().postDataJSON()); return confirmed(route); });
+  try {
+    await seedOldBuild(first, oldPending, oldBatch);
+    await warningShows(first, "2 save results need review");
+    await first.click("#retryFailedBatch"); await first.click("#confirmGo");
+    await first.waitForSelector("#retryFailedBatch", { state: "detached" });
+    assert.equal(calls[0].operation_id, oldBatchId);
+    assert.equal((await batch(first)).jobs[0].state, "done");
+    assert.equal(await first.evaluate((key) => localStorage.getItem(key), batchKey), null);
+    await start(first, sample("old single")); assert.equal(await settled(first), 200);
+    assert.equal(calls[1].operation_id, oldId);
+    await first.click("#dismissBatch");
+    await first.waitForSelector("#batchResults", { state: "hidden" });
+    // An out-of-date copy written back must not bring settled saves back to life.
+    await seedOldBuild(first, oldPending, oldBatch);
+    await start(first, sample("old single")); assert.equal(await settled(first), 200);
+    assert.notEqual(calls[2].operation_id, oldId);
+    assert.equal(await first.locator("#batchResults").isHidden(), true);
+    assert.equal((await first.locator("#writeWarning").textContent()).trim(), "");
+  } finally { await ctx.close(); }
+});
+
+test("an old version's uncertain ticket survives while new saves come and go", async () => {
+  const calls = [];
+  const { ctx, first, second } = await twoTabs((route) => {
+    calls.push(route.request().postDataJSON());
+    return calls.at(-1).description === "new" ? confirmed(route) : uncertain(route);
+  });
+  try {
+    await seedOldBuild(first, oldPending);
+    await start(second, sample("new")); assert.equal(await settled(second), 200);
+    await start(second, sample("old single")); assert.equal(await settled(second), 502);
+    await start(first, sample("old single")); assert.equal(await settled(first), 502);
+    assert.deepEqual(calls.slice(1).map((body) => body.operation_id), [oldId, oldId]);
+    await warningShows(first, "2 save results need review");
+  } finally { await ctx.close(); }
+});
+
+test("unreadable or blocked saved-work storage prevents all accounting requests", async () => {
+  let calls = 0;
+  const { ctx, first } = await twoTabs((route) => { calls++; return confirmed(route); });
+  const attempt = (page) => page.evaluate(async (body) => {
+    try { await ProjectWorkspace.write("POST", "/api/timeactivity", body); return ""; } catch (error) { return error.message; }
+  }, sample());
+  try {
+    await seedOldBuild(first, "{not json");
+    assert.match(await attempt(first), /retry information on this device is unreadable/);
+    const blocked = await ctx.newPage();
+    await blocked.addInitScript(() => { IDBFactory.prototype.open = () => { throw new DOMException("blocked", "SecurityError"); }; });
+    await blocked.goto("https://app.test/");
+    await blocked.waitForSelector("#workspaceMenuButton:not([hidden])");
+    assert.match(await attempt(blocked), /cannot preserve your work safely/);
+    assert.equal(calls, 0);
   } finally { await ctx.close(); }
 });
