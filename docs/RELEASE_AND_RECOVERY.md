@@ -48,6 +48,11 @@ Hosted/production startup requires an app password. Browser writes require
 HTTPS or localhost and a browser supporting Web Locks; unsupported contexts fail
 closed instead of risking simultaneous save recovery changes.
 
+Since build 2027.01.02.1 the browser keeps save retry tickets and batch records
+in IndexedDB, and still reads those an earlier build left in `localStorage`. An
+earlier build cannot see the newer ones, so resolve every save that needs review
+on each device before rolling back past this build.
+
 The Mac launcher preserves uncommitted files, skips updates on another branch,
 and only fast-forwards `main`. It never resets or force-cleans the checkout.
 If first-time setup finds an older installation, it stops without copying its
