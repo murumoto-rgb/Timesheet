@@ -3,7 +3,7 @@ annotated-types==0.8.0
 anyio==4.14.2
 boolean.py==5.0
 CacheControl==0.14.4
-certifi==2026.7.22
+certifi==2026.11.20
 cffi==2.1.1
 charset-normalizer==3.5.1
 click==8.5.0
@@ -11,7 +11,7 @@ cryptography==50.0.1
 cyclonedx-python-lib==9.1.0
 defusedxml==0.7.1
 fastapi==0.139.0
-filelock==3.32.4
+filelock==4.7.0
 h11==0.16.0
 httptools==0.8.0
 idna==3.19
@@ -19,7 +19,7 @@ iniconfig==2.3.0
 license-expression==30.4.4
 markdown-it-py==4.2.0
 mdurl==0.1.2
-msgpack==1.2.2
+msgpack==1.2.4
 packageurl-python==0.17.6
 packaging==26.3
 pip==26.2.1
